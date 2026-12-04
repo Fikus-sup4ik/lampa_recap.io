@@ -657,29 +657,57 @@ var Tracker = {
 
 var FAV_TYPES = ['history', 'viewed', 'continued', 'thrown', 'look', 'like', 'book', 'wath', 'scheduled'];
 
+/* Картки з усіх доступних джерел. При синхронізації CUB Favorite.get() віддає
+ * закладки акаунта, а локальний Storage 'favorite' може містити історію, накопичену
+ * на цьому пристрої до входу в акаунт, — беремо обидва. history — ключі тайтлів,
+ * які Lampa додала в «Історію» (це відбувається при ЗАПУСКУ відтворення). */
 function gatherCards() {
-    var cards = {};
+    var cards = {}, history = [], seenH = {};
+    function add(c, isHistory) {
+        if (!c || !c.id) return;
+        var k = cardKey(c);
+        if (!k) return;
+        if (!cards[k]) cards[k] = snap(c);
+        else if (!cards[k].poster_path && c.poster_path) cards[k] = snap(c);
+        if (isHistory && !seenH[k]) { seenH[k] = 1; history.push(k); }
+    }
+    var i, j, list;
     var F = lampa().Favorite;
-    if (!F || !F.get) return cards;
-    for (var i = 0; i < FAV_TYPES.length; i++) {
-        var list = [];
-        try { list = F.get({ type: FAV_TYPES[i] }) || []; } catch (e) { list = []; }
-        for (var j = 0; j < list.length; j++) {
-            var c = list[j];
-            if (!c || !c.id) continue;
-            var k = cardKey(c);
-            if (!cards[k]) cards[k] = snap(c);
+    if (F && F.get) {
+        for (i = 0; i < FAV_TYPES.length; i++) {
+            list = [];
+            try { list = F.get({ type: FAV_TYPES[i] }) || []; } catch (e) { list = []; }
+            for (j = 0; j < list.length; j++) add(list[j], FAV_TYPES[i] === 'history');
         }
     }
-    return cards;
+    /* локальна історія (працює і коли увімкнено акаунт CUB) */
+    var local = sget('favorite', {});
+    if (local && typeof local === 'object' && local.card && local.card.length) {
+        var byId = {};
+        for (j = 0; j < local.card.length; j++) if (local.card[j] && local.card[j].id) byId[local.card[j].id] = local.card[j];
+        var hist = local.history || [];
+        for (j = 0; j < hist.length; j++) if (byId[hist[j]]) add(byId[hist[j]], true);
+        for (j = 0; j < local.card.length; j++) add(local.card[j], false);
+    }
+    /* усі закладки акаунта (метадані для зіставлення) */
+    try {
+        var A = lampa().Account;
+        if (A && A.Bookmarks && A.Bookmarks.all) {
+            list = A.Bookmarks.all() || [];
+            for (j = 0; j < list.length; j++) add(list[j], false);
+        }
+    } catch (e) {}
+    return { cards: cards, history: history };
 }
 
 function gather() {
     Journal.flush();
     var raw = sget(timelineFile(), {});
     if (!raw || typeof raw !== 'object') raw = {};
+    var g = gatherCards();
     return {
-        cards: gatherCards(),
+        cards: g.cards,
+        history: g.history,
         raw: raw,
         journal: Journal.load(),
         details: {}
@@ -766,16 +794,33 @@ function compute(ctx, period) {
     }
 
     /* 1. Timeline */
+    var unEst = 0, unWd = [0, 0, 0, 0, 0, 0, 0], unHr = [], unDated = 0, rawTotal = 0, rawDone = 0;
+    for (var q = 0; q < 24; q++) unHr.push(0);
     for (h in ctx.raw) {
         var r = roadOf(ctx.raw[h]);
         if (!r || !(r.percent > 0)) continue;
+        rawTotal++;
+        if (r.percent >= DONE) rawDone++;
         var key = r.card ? String(r.card) : (map[h] ? map[h].k : '');
         if (!period.all && !r.updated) {
             if (r.percent >= DONE) undated++;
             continue;
         }
         if (!key) {
-            if (r.percent >= DONE && inPeriod(r)) unmatched++;
+            /* перегляд реальний, але невідомо чого саме: рахуємо лише в час і звички */
+            if (inPeriod(r)) {
+                var ud = +r.duration || 0, up = +r.time || 0;
+                if (!(ud > 0 && ud < MIN_DUR)) unEst += ud > 0 ? Math.min(up, ud) : up;
+                if (r.percent >= DONE) {
+                    unmatched++;
+                    if (r.updated) {
+                        var udt = new Date(r.updated);
+                        unWd[udt.getDay()]++;
+                        unHr[udt.getHours()]++;
+                        unDated++;
+                    }
+                }
+            }
             continue;
         }
         file(item(key), h).tl = r;
@@ -830,9 +875,16 @@ function compute(ctx, period) {
         hourCount: [], countDated: 0,
         days: days, hours: hours,
         watched: [],
-        since: ctx.journal.since || 0
+        launched: [],
+        since: ctx.journal.since || 0,
+        diag: { timeline: rawTotal, done: rawDone, cards: 0, history: (ctx.history || []).length, file: timelineFile() }
     };
-    for (i = 0; i < 24; i++) res.hourCount.push(0);
+    for (i = 0; i < 24; i++) res.hourCount.push(unHr[i]);
+    for (i = 0; i < 7; i++) res.weekdayCount[i] = unWd[i];
+    res.countDated = unDated;
+    res.est += unEst;
+    res.unmatchedEst = unEst;
+    for (k in ctx.cards) res.diag.cards++;
 
     for (k in items) {
         var I = items[k];
@@ -881,6 +933,22 @@ function compute(ctx, period) {
             res.episodes += agg.done;
         }
     }
+    /* 5. Запущені тайтли («Історія» Lampa): дат у Lampa для них немає,
+     * тож вони доступні лише в режимі «весь час». */
+    if (period.all) {
+        var hk = ctx.history || [];
+        for (i = 0; i < hk.length; i++) {
+            var pk2 = parseKey(hk[i]);
+            var hc = ctx.cards[hk[i]];
+            if (!pk2 || !hc) continue;
+            var hd = ctx.details[hk[i]];
+            if (hd) {
+                hc = extend({}, hc);
+                if (!hc.poster_path && hd.p) hc.poster_path = hd.p;
+            }
+            res.launched.push({ key: hk[i], type: pk2.type, card: hc, title: cardTitle(hc), views: 0, sec: 0, last: 0, eps: 0 });
+        }
+    }
     return res;
 }
 
@@ -915,18 +983,34 @@ function finalize(ctx, res, genreNames) {
     res.series.sort(function (a, b) { return b.eps - a.eps || (b.last || 0) - (a.last || 0); });
     S.series = { count: res.series.length, episodes: res.episodes, list: res.series };
 
+    /* Запущені тайтли (з «Історії» Lampa) */
+    var lm = [], ls = [], i, w;
+    for (i = 0; i < res.launched.length; i++) (res.launched[i].type === 'tv' ? ls : lm).push(res.launched[i]);
+    S.launched = { movies: lm, series: ls, total: res.launched.length };
+
     /* Постери для заставки/тунелю */
-    var posters = [], i, w;
+    var posters = [];
     var watched = res.watched.slice().sort(byLast);
-    for (i = 0; i < watched.length; i++) posters.push(posterOf(watched[i].card, 'w342'));
+    /* смак (жанр, актор) — за переглянутими; якщо їх замало, додаємо запущені й чесно це підписуємо */
+    var taste = watched.slice();
+    S.tasteLaunched = false;
+    if (watched.length < 3 && res.launched.length) {
+        var inW = {};
+        for (i = 0; i < watched.length; i++) inW[watched[i].key] = 1;
+        for (i = 0; i < res.launched.length && taste.length < MAX_ENRICH; i++) {
+            if (!inW[res.launched[i].key]) taste.push(res.launched[i]);
+        }
+        S.tasteLaunched = taste.length > watched.length;
+    }
+    for (i = 0; i < taste.length; i++) posters.push(posterOf(taste[i].card, 'w342'));
     if (posters.length < 12) for (var ck in ctx.cards) posters.push(posterOf(ctx.cards[ck], 'w342'));
     S.posters = uniq(posters).slice(0, 60);
 
     /* Жанри */
     var gCount = {}, gPosters = {}, withGenre = 0, idName = {};
     for (var gk in genreNames) idName[gk] = genreNames[gk];
-    for (i = 0; i < watched.length; i++) {
-        w = watched[i];
+    for (i = 0; i < taste.length; i++) {
+        w = taste[i];
         var d = ctx.details[w.key], ids = [];
         if (d && d.g && d.g.length) {
             for (var gi = 0; gi < d.g.length; gi++) { ids.push(d.g[gi][0]); idName[d.g[gi][0]] = d.g[gi][1]; }
@@ -958,8 +1042,8 @@ function finalize(ctx, res, genreNames) {
 
     /* Актор року: у скількох переглянутих тайтлах (топ-12 акторського складу) */
     var actors = {};
-    for (i = 0; i < watched.length; i++) {
-        w = watched[i];
+    for (i = 0; i < taste.length; i++) {
+        w = taste[i];
         var dd = ctx.details[w.key];
         if (!dd || !dd.c) continue;
         for (var ai = 0; ai < dd.c.length; ai++) {
@@ -1027,7 +1111,9 @@ function finalize(ctx, res, genreNames) {
     S.undated = res.undated;
     S.since = res.since;
     S.titles = watched.length;
-    S.empty = !watched.length;
+    S.diag = res.diag;
+    S.diag.matched = watched.length;
+    S.empty = !watched.length && !res.launched.length;
     return S;
 }
 
@@ -1065,9 +1151,11 @@ var Stats = {
 
         var list = first.watched.slice().sort(function (a, b) { return (b.last || 0) - (a.last || 0); });
         var need = [];
+        if (list.length < 3) list = list.concat(first.launched);
+        var seenNeed = {};
         for (var i = 0; i < list.length && need.length < MAX_ENRICH; i++) {
             var pk = parseKey(list[i].key);
-            if (pk && pk.tmdb) need.push(list[i].key);
+            if (pk && pk.tmdb && !seenNeed[list[i].key]) { seenNeed[list[i].key] = 1; need.push(list[i].key); }
         }
 
         function finish(genres) {
@@ -1114,6 +1202,11 @@ var Stats = {
     quickCount: function (year) {
         var ctx = gather();
         return compute(ctx, { all: false, year: year }).watched.length;
+    },
+
+    quickAll: function () {
+        var ctx = gather(), r = compute(ctx, { all: true, year: 0 });
+        return r.watched.length + r.launched.length;
     }
 };
 
@@ -1787,13 +1880,16 @@ var SceneTunnel = {
 var SceneMovies = {
     id: 'movies', dur: 9500, tone: '', fx: 'drift',
     build: function (S, ctx) {
-        var el = ctx.el, M = S.movies;
+        var el = ctx.el, M = S.movies, LM = S.launched.movies;
+        /* немає повних переглядів, але є запуски — показуємо запуски з чесним підписом */
+        var byLaunch = !M.count && LM.length > 0;
+        var showList = byLaunch ? LM : M.list;
         el.className += ' s-movies';
         var orbit = div('lr-orbit');
         /* фіксовані слоти по краях кадру: центр лишається вільним для питання й лічильника */
         var SLOTS = [[-38, -16], [-22, -19], [22, -19], [38, -16], [-42, 1], [42, 1], [-36, 16], [-21, 18], [21, 18], [36, 16], [-7, -21], [7, -21]];
         if (ctx.lite) SLOTS = [SLOTS[0], SLOTS[3], SLOTS[4], SLOTS[5], SLOTS[6], SLOTS[9], SLOTS[1], SLOTS[2]];
-        var list = M.list.slice(0, SLOTS.length), n = list.length;
+        var list = showList.slice(0, SLOTS.length), n = list.length;
         for (var i = 0; i < n; i++) {
             var x = SLOTS[i][0] + rand(-1.2, 1.2), y = SLOTS[i][1] + rand(-1, 1), z = rand(-6, 3);
             var slot = div('lr-slot');
@@ -1807,16 +1903,21 @@ var SceneMovies = {
         el.appendChild(orbit);
 
         var c = div('lr-center');
-        c.appendChild(div('lr-h2 lr-glow q', 'Скільки фільмів ти переглянув ' + S.when + '?'));
+        c.appendChild(div('lr-h2 lr-glow q', byLaunch ? 'Скільки фільмів ти запускав у Lampa?' : 'Скільки фільмів ти переглянув ' + S.when + '?'));
         var big = div('lr-big lr-grad lr-glow', '0');
         c.appendChild(big);
         var after = div('after');
-        after.appendChild(div('lr-sub', plural(M.count, 'фільм переглянуто повністю', 'фільми переглянуто повністю', 'фільмів переглянуто повністю')));
-        if (M.started) after.appendChild(div('lr-pill', 'і ще ' + M.started + ' ' + plural(M.started, 'розпочато', 'розпочато', 'розпочато') + ', але не завершено'));
+        var shown = byLaunch ? LM.length : M.count;
+        if (byLaunch) after.appendChild(div('lr-sub', plural(shown, 'фільм запущено', 'фільми запущено', 'фільмів запущено')));
+        else after.appendChild(div('lr-sub', plural(shown, 'фільм переглянуто повністю', 'фільми переглянуто повністю', 'фільмів переглянуто повністю')));
+        if (!byLaunch && M.started) after.appendChild(div('lr-pill', 'і ще ' + M.started + ' розпочато, але не завершено'));
+        if (!byLaunch && LM.length > M.count) after.appendChild(div('lr-pill', 'усього в історії запусків: ' + LM.length));
         c.appendChild(after);
         el.appendChild(c);
-        ctx.count(big, M.count, 2200, 1700);
-        ctx.note('Переглянутим вважається фільм, дивлений щонайменше до ' + DONE + '% тривалості. Просто запуски не враховуються.');
+        ctx.count(big, shown, 2200, 1700);
+        ctx.note(byLaunch
+            ? 'Lampa додає фільм в «Історію» при запуску, а прогрес перегляду (≥' + DONE + '%) збережено не для всіх. Тому це кількість запусків, а не повних переглядів.'
+            : 'Переглянутим вважається фільм, дивлений щонайменше до ' + DONE + '% тривалості. Просто запуски не враховуються.');
     }
 };
 
@@ -1824,29 +1925,31 @@ var SceneMovies = {
 var SceneSeries = {
     id: 'series', dur: 9500, tone: 'ice', fx: 'drift',
     build: function (S, ctx) {
-        var el = ctx.el, Se = S.series;
+        var el = ctx.el, Se = S.series, LS = S.launched.series;
+        var byLaunch = !Se.count && LS.length > 0;
+        var shownCount = byLaunch ? LS.length : Se.count;
         el.className += ' s-series';
         var left = div('lr-left');
         var n1 = div('n1');
         n1.appendChild(div('lr-kicker', 'Серіали'));
         var big = div('lr-big lr-grad lr-glow', '0');
         n1.appendChild(big);
-        n1.appendChild(div('lr-h2', plural(Se.count, 'серіал', 'серіали', 'серіалів')));
+        n1.appendChild(div('lr-h2', plural(shownCount, 'серіал', 'серіали', 'серіалів') + (byLaunch ? ' запущено' : '')));
         left.appendChild(n1);
         var n2 = div('n2 lr-mt2');
         var eps = div('lr-h1', '0');
         n2.appendChild(eps);
         n2.appendChild(div('lr-sub', plural(Se.episodes, 'епізод переглянуто', 'епізоди переглянуто', 'епізодів переглянуто')));
-        left.appendChild(n2);
+        if (Se.episodes) left.appendChild(n2);
         el.appendChild(left);
 
         var deck = div('lr-deck');
-        var list = Se.list.slice(0, 4);
+        var list = (byLaunch ? LS : Se.list).slice(0, 4);
         for (var i = 0; i < list.length; i++) {
             var it = list[i];
             var card = div('lr-card');
             card.appendChild(pimg(posterOf(it.card, 'w342')));
-            card.appendChild(div('cap', '<b>' + esc(it.title) + '</b><span>' + it.eps + ' ' + plural(it.eps, 'епізод', 'епізоди', 'епізодів') + '</span>'));
+            card.appendChild(div('cap', '<b>' + esc(it.title) + '</b>' + (it.eps ? '<span>' + it.eps + ' ' + plural(it.eps, 'епізод', 'епізоди', 'епізодів') + '</span>' : '')));
             card.style.left = (i * 12.6) + 'em';
             card.style.zIndex = 10 - i;
             tf(card, 'translate3d(0,' + (i % 2 ? 1.8 : -0.8) + 'em,0) rotateY(' + (-10 + i * 5) + 'deg)');
@@ -1854,8 +1957,9 @@ var SceneSeries = {
             deck.appendChild(card);
         }
         el.appendChild(deck);
-        ctx.count(big, Se.count, 1600, 600);
-        ctx.count(eps, Se.episodes, 2000, 1400);
+        ctx.count(big, shownCount, 1600, 600);
+        if (Se.episodes) ctx.count(eps, Se.episodes, 2000, 1400);
+        if (byLaunch) ctx.note('Це серіали з «Історії» Lampa (запуски). Повністю переглянутих серій із збереженим прогресом не знайдено.');
     }
 };
 
@@ -1897,7 +2001,7 @@ var SceneGenre = {
             ring.querySelector('circle.fg').setAttribute('stroke-dashoffset', (L * (1 - G.pct / 100)).toFixed(1));
         }, 2100);
         ctx.count(ring.querySelector('.val b'), G.pct, 2300, 2100, function (v) { return v + '%'; });
-        ctx.note('Відсоток — частка переглянутих фільмів і серіалів, у яких є цей жанр (за даними TMDB). Один тайтл може мати кілька жанрів.');
+        ctx.note('Відсоток — частка ' + (S.tasteLaunched ? 'переглянутих і запущених' : 'переглянутих') + ' фільмів і серіалів, у яких є цей жанр (за даними TMDB). Один тайтл може мати кілька жанрів.');
     }
 };
 
@@ -1926,7 +2030,7 @@ var SceneActor = {
         }
         r.appendChild(row);
         el.appendChild(r);
-        ctx.note('Враховано головний акторський склад (до 12 імен) кожного переглянутого фільму чи серіалу за даними TMDB.');
+        ctx.note('Враховано головний акторський склад (до 12 імен) кожного ' + (S.tasteLaunched ? 'переглянутого чи запущеного' : 'переглянутого') + ' фільму чи серіалу за даними TMDB.');
     }
 };
 
@@ -2109,7 +2213,9 @@ var SceneFinal = {
         el.appendChild(head);
 
         if (S.movies.count) cards.push({ k: 'Фільми', v: fmtNum(S.movies.count), s: 'переглянуто повністю' });
+        else if (S.launched.movies.length) cards.push({ k: 'Фільми', v: fmtNum(S.launched.movies.length), s: 'запущено' });
         if (S.series.count) cards.push({ k: 'Серіали', v: fmtNum(S.series.count), s: fmtNum(S.series.episodes) + ' ' + plural(S.series.episodes, 'епізод', 'епізоди', 'епізодів') });
+        else if (S.launched.series.length) cards.push({ k: 'Серіали', v: fmtNum(S.launched.series.length), s: 'запущено' });
         if (S.time.total >= 60) {
             var t = hm(S.time.total);
             cards.push({ k: 'Час перегляду', v: (S.time.est ? '≈' : '') + (t.h ? fmtNum(t.h) + ' год' : t.m + ' хв'), s: t.h ? t.m + ' хв' : '' });
@@ -2148,7 +2254,7 @@ var SceneFinal = {
         ctx.setButtons([b1, b2, b3], 0);
 
         var notes = [];
-        if (S.unmatched) notes.push(S.unmatched + ' ' + plural(S.unmatched, 'перегляд', 'перегляди', 'переглядів') + ' не вдалося зіставити з карткою — їх не враховано.');
+        if (S.unmatched) notes.push(S.unmatched + ' ' + plural(S.unmatched, 'завершений перегляд', 'завершені перегляди', 'завершених переглядів') + ' не вдалося зіставити з карткою: вони враховані лише в часі та звичках.');
         if (S.undated) notes.push(S.undated + ' ' + plural(S.undated, 'запис', 'записи', 'записів') + ' історії без дати (стара версія Lampa) не увійшли в підсумки року — їх видно в режимі «весь час».');
         if (notes.length) ctx.note(notes.join(' '));
     }
@@ -2165,6 +2271,11 @@ var SceneEmpty = {
         var sub = div('lr-sub lr-mt2', 'Recap будується лише з реальних даних: фільм чи серія вважаються переглянутими, коли їх подивились щонайменше до ' + DONE + '%.<br>Дивись кіно в Lampa — плагін уже веде облік, і твої підсумки зʼявляться тут.');
         sub.style.maxWidth = '40em';
         c.appendChild(sub);
+        if (S.diag) {
+            var dg = div('lr-pill', 'Діагностика: записів прогресу Lampa — ' + S.diag.timeline + ' (завершених ' + S.diag.done + '), карток в історії — ' + S.diag.history + ', усього карток — ' + S.diag.cards + ', зіставлено — ' + S.diag.matched);
+            dg.style.marginTop = '2em';
+            c.appendChild(dg);
+        }
         var btns = div('lr-fbtns');
         btns.style.position = 'relative';
         btns.style.bottom = 'auto';
@@ -2191,8 +2302,8 @@ function habitsAvailable(S) { return habitTiles(S).length >= 2; }
 function buildSceneList(S) {
     if (S.empty) return [SceneIntro, SceneEmpty];
     var list = [SceneIntro, SceneTunnel];
-    if (S.movies.count) list.push(SceneMovies);
-    if (S.series.count) list.push(SceneSeries);
+    if (S.movies.count || S.launched.movies.length) list.push(SceneMovies);
+    if (S.series.count || S.launched.series.length) list.push(SceneSeries);
     if (S.genre) list.push(SceneGenre);
     if (S.actor) list.push(SceneActor);
     if (S.top.length) list.push(SceneTop);
@@ -2307,7 +2418,11 @@ var App = {
             try { prev = Stats.quickCount(y - 1); } catch (e) {}
             if (prev > cur) return { all: false, year: y - 1 };
         }
-        if (cur > 0) return { all: false, year: y };
+        /* рік показуємо, якщо за нього є хоча б 3 повні перегляди; інакше — весь час */
+        if (cur >= 3) return { all: false, year: y };
+        var all = 0;
+        try { all = Stats.quickAll(); } catch (e) {}
+        if (cur > 0 && all <= cur) return { all: false, year: y };
         return { all: true, year: y };
     },
 
@@ -2640,6 +2755,7 @@ var App = {
         var S = this.S, L = [];
         L.push('LAMPA RECAP ' + (S.all ? '· весь час' : S.year));
         if (S.movies.count) L.push('🎬 Фільмів переглянуто: ' + S.movies.count);
+        else if (S.launched.movies.length) L.push('🎬 Фільмів запущено: ' + S.launched.movies.length);
         if (S.series.count) L.push('📺 Серіалів: ' + S.series.count + ' (' + S.series.episodes + ' ' + plural(S.series.episodes, 'епізод', 'епізоди', 'епізодів') + ')');
         if (S.time.total >= 60) L.push('⏱ Час перегляду: ' + (S.time.est ? '≈' : '') + hmText(S.time.total));
         if (S.genre) L.push('🎭 Жанр року: ' + cap(S.genre.name) + ' (' + S.genre.pct + '%)');
@@ -2676,6 +2792,7 @@ var App = {
 
         var rows = [];
         if (S.movies.count) rows.push(['ФІЛЬМИ', fmtNum(S.movies.count)]);
+        else if (S.launched.movies.length) rows.push(['ФІЛЬМИ (ЗАПУЩЕНО)', fmtNum(S.launched.movies.length)]);
         if (S.series.count) rows.push(['СЕРІАЛИ · ЕПІЗОДИ', S.series.count + ' · ' + fmtNum(S.series.episodes)]);
         if (S.time.total >= 60) rows.push(['ЧАС ПЕРЕГЛЯДУ', (S.time.est ? '≈' : '') + hmText(S.time.total)]);
         if (S.genre) rows.push(['ЖАНР РОКУ', cap(S.genre.name)]);
